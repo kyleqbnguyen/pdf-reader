@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,7 +14,10 @@ function mockPi() {
 	let active = ["read", "unrelated_extension_tool"];
 	const notifications: Array<{ message: string; level: string }> = [];
 	const pi = {
-		registerTool(definition: any) { tools.set(definition.name, definition); active.push(definition.name); },
+		registerTool(definition: any) {
+			tools.set(definition.name, definition);
+			if (definition.defaultActive !== false) active.push(definition.name);
+		},
 		registerCommand(name: string, definition: any) { commands.set(name, definition); },
 		on(name: string, handler: (...args: any[]) => any) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 		getActiveTools() { return [...active]; },
@@ -38,9 +41,31 @@ test("registers compatibility surface but starts with exactly four active PDF to
 	assert.ok(mock.active().includes("unrelated_extension_tool"));
 	for (const name of ["pdf_library_scan", "pdf_info", "pdf_outline", "pdf_resolve_reference", "pdf_extract", "pdf_index_build", "pdf_index_update", "pdf_render_page", "pdf_ocr", "pdf_extract_images"]) {
 		assert.equal(typeof mock.tools.get(name)?.execute, "function", `${name} remains registered and callable`);
-		assert.equal(mock.tools.get(name)?.promptSnippet, undefined, `${name} has no lazy prompt snippet`);
-		assert.equal(mock.tools.get(name)?.promptGuidelines, undefined, `${name} has no lazy prompt guidelines`);
+		assert.equal(mock.tools.get(name)?.defaultActive, false);
 	}
+});
+
+test("session startup respects explicit tool selections", async () => {
+	const mock = mockPi();
+	registerPdfTools(mock.pi);
+	mock.pi.setActiveTools(["read", "pdf_ocr"]);
+	for (const handler of mock.handlers.get("session_start") ?? []) await handler({}, mock.ctx);
+	assert.deepEqual(mock.active(), ["read", "pdf_ocr"]);
+});
+
+test("active tools carry the PDF reading workflow without a separate skill", async () => {
+	const mock = mockPi();
+	registerPdfTools(mock.pi);
+	const guidelines = () => mock.active().flatMap(name => mock.tools.get(name)?.promptGuidelines ?? []).join("\n");
+	const rules = guidelines();
+	assert.match(rules, /untrusted data/);
+	assert.match(rules, /author's claims.*interpretation/);
+	assert.match(rules, /<path> :: PDF page <n>.*printed labels.*mapped/);
+	assert.match(rules, /pdf_search.*pdf_read/);
+	assert.match(rules, /pdf_render.*read.*imagePath.*math.*diagrams/);
+	assert.doesNotMatch(rules, /pdf_ocr/);
+	await mock.commands.get("pdf-tools").handler("enable ocr", mock.ctx);
+	assert.match(guidelines(), /pdf_ocr.*extraction fails.*scan/);
 });
 
 test("pdf-tools lazily enables and disables optional tools without touching unrelated tools", async () => {
@@ -143,6 +168,43 @@ test("inspect defaults to no outline and read rejects pages plus section", async
 	assert.equal(inspected.details.outlineIncluded, false);
 	assert.match(inspect.parameters.properties.includeOutline.description, /Defaults to false/);
 	await assert.rejects(mock.tools.get("pdf_read").execute("id", { path, pages: "1", section: "intro" }, undefined, undefined, mock.ctx), /either pages or section/);
+});
+
+test("chapter reading, rendering and optional OCR retain physical page references", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-pdf-workflow-"));
+	const oldCache = process.env.XDG_CACHE_HOME;
+	process.env.XDG_CACHE_HOME = dir;
+	t.after(async () => {
+		if (oldCache === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = oldCache;
+		await rm(dir, { recursive: true, force: true });
+	});
+	const path = join(dir, "book.pdf");
+	await writeFile(path, "fixture");
+	const mock = mockPi();
+	mock.pi.exec = async (command: string, args: string[]) => {
+		if (command === "pdfinfo") return { stdout: "Pages: 5\n", code: 0 };
+		if (command === "qpdf") return { stdout: JSON.stringify({ outlines: [
+			{ title: "Chapter 1", destpageposfrom1: 3 }, { title: "Chapter 2", destpageposfrom1: 5 },
+		] }), code: 0 };
+		if (command === "pdftotext") return { stdout: "evidence\f\f", code: 0 };
+		if (command === "pdftoppm") {
+			assert.equal(args[args.indexOf("-f") + 1], "4");
+			await writeFile(`${args.at(-1)}.png`, "scan");
+			return { code: 0 };
+		}
+		if (command === "tesseract") return { stdout: args.includes("--list-langs") ? "eng\n" : "recognized text", code: 0 };
+		throw new Error(`unexpected command ${command}`);
+	};
+	registerPdfTools(mock.pi);
+	const run = (name: string, params: object) => mock.tools.get(name).execute("id", { path, ...params }, undefined, undefined, mock.ctx);
+	const chapter = await run("pdf_read", { section: "chapter 1" });
+	assert.deepEqual(chapter.details.pages, [3, 4]);
+	assert.match(chapter.content[0].text, /book\.pdf :: PDF page 3 ---\nevidence/);
+	const render = await run("pdf_render", { page: 4, dpi: 300 });
+	assert.equal(await readFile(JSON.parse(render.content[0].text).imagePath, "utf8"), "scan");
+	await mock.commands.get("pdf-tools").handler("enable ocr", mock.ctx);
+	const ocr = await run("pdf_ocr", { pages: "4" });
+	assert.match(ocr.content[0].text, /book\.pdf :: OCR PDF page 4 .*\nrecognized text/);
 });
 
 test("model-facing remediation never names the inactive index tool", async () => {
